@@ -1,6 +1,11 @@
-﻿// Generates symbiote-morph.ani: the arrow is swallowed by black symbiote ooze,
-// writhes into an original ooze creature with glowing green eyes, then recedes
-// back into a normal white arrow so the hand-off to the real cursor is seamless.
+﻿// Draws the Symbiote Cursor animations.
+// The ooze has several original forms. Every form is an outline of N points that
+// starts at the cursor tip, so any form can morph smoothly into any other, and
+// the tip (the click hotspot) never moves.
+//
+// Output:
+//   trans-<from>-<to>.ani   16 frames x 50 ms   one form morphing into another
+//   idle-<form>.ani         24 frames, looping  a form holding its shape and writhing
 using System;
 using System.Collections.Generic;
 using System.Drawing;
@@ -11,11 +16,16 @@ using System.IO;
 public static class SymbioteGen
 {
     const int S = 64;          // canvas size (Windows scales to the user's cursor size)
-    const int N = 200;         // contour samples
-    public const int Frames = 32;
-    public const int RateJiffies = 3; // 3/60 s = 50 ms per frame -> 1.6 s total
+    const int N = 200;         // outline samples
+    public const int RateJiffies = 3; // 3/60 s = 50 ms per frame
+    const int TransFrames = 16, IdleFrames = 24, IdleRate = 5;
     static readonly PointF Hot = new PointF(3, 3);
+    const float PI = (float)Math.PI;
 
+    // The order Alt+C cycles through. "arrow" is the normal cursor at both ends.
+    public static readonly string[] Cycle = { "creature", "claw", "crawler", "blade" };
+
+    // ---------- helpers ----------
     static float SS(float a, float b, float x) { float t = Math.Max(0, Math.Min(1, (x - a) / (b - a))); return t * t * (3 - 2 * t); }
     static float Bump(float x, float c, float w) { float d = (x - c) / w; return (float)Math.Exp(-d * d); }
     static float Dist(PointF a, PointF b) { float dx = a.X - b.X, dy = a.Y - b.Y; return (float)Math.Sqrt(dx * dx + dy * dy); }
@@ -37,32 +47,11 @@ public static class SymbioteGen
         return res;
     }
 
-    static PointF[] ArrowShape()
+    // Outline from x,y pairs. Start at the tip, go down the left side first.
+    static PointF[] Poly(params float[] xy)
     {
-        float[,] p = { { 0, 0 }, { 0, 17 }, { 4, 13 }, { 7, 20 }, { 9.3f, 19 }, { 6.4f, 12.3f }, { 12, 12.3f } };
         var l = new List<PointF>();
-        for (int i = 0; i < p.GetLength(0); i++) l.Add(new PointF(Hot.X + p[i, 0] * 2.2f, Hot.Y + p[i, 1] * 2.2f));
-        return Resample(l, N);
-    }
-
-    static readonly PointF HeadC = new PointF(27, 33);
-    const float HeadR = 19;
-
-    static PointF[] HeadShape()
-    {
-        double dx = Hot.X - HeadC.X, dy = Hot.Y - HeadC.Y, d = Math.Sqrt(dx * dx + dy * dy);
-        double beta = Math.Atan2(dy, dx), delta = Math.Acos(HeadR / d);
-        var arc = new List<PointF>();
-        double a0 = beta + delta, a1 = beta - delta + 2 * Math.PI;
-        for (int i = 0; i <= 80; i++)
-        {
-            double a = a0 + (a1 - a0) * i / 80.0;
-            // slightly squashed jaw on the bottom for a more skull-like silhouette
-            double r = HeadR * (1 + 0.08 * Math.Sin(2 * (a - beta)));
-            arc.Add(new PointF((float)(HeadC.X + r * Math.Cos(a)), (float)(HeadC.Y + r * Math.Sin(a))));
-        }
-        arc.Reverse(); // go down the left side first, like the arrow
-        var l = new List<PointF> { Hot }; l.AddRange(arc);
+        for (int i = 0; i < xy.Length; i += 2) l.Add(new PointF(xy[i], xy[i + 1]));
         return Resample(l, N);
     }
 
@@ -73,7 +62,168 @@ public static class SymbioteGen
         return a;
     }
 
-    // Spikes (s position on contour, height, width, speed, phase)
+    // ---------- forms ----------
+    class Form
+    {
+        public string Name;
+        public PointF[] Pts;
+        public bool IsArrow;
+        public float Tend = 0.35f;                 // how much it writhes while idle
+        public Action<Graphics, float, float> Deco; // (graphics, alpha 0..1, phase)
+    }
+
+    static readonly Dictionary<string, Form> Forms = BuildForms();
+
+    static Dictionary<string, Form> BuildForms()
+    {
+        var d = new Dictionary<string, Form>();
+
+        // normal arrow
+        var arrow = new List<PointF>();
+        float[,] a = { { 0, 0 }, { 0, 17 }, { 4, 13 }, { 7, 20 }, { 9.3f, 19 }, { 6.4f, 12.3f }, { 12, 12.3f } };
+        for (int i = 0; i < a.GetLength(0); i++) arrow.Add(new PointF(Hot.X + a[i, 0] * 2.2f, Hot.Y + a[i, 1] * 2.2f));
+        d["arrow"] = new Form { Name = "arrow", Pts = Resample(arrow, N), IsArrow = true, Tend = 0 };
+
+        // creature: a teardrop head with three glowing eyes
+        var headC = new PointF(27, 33);
+        d["creature"] = new Form { Name = "creature", Pts = Teardrop(headC, 19), Deco = (g, al, ph) => CreatureEyes(g, al, headC) };
+
+        // claw: three talons, the middle one is the tip, with one eye on the back of the hand
+        d["claw"] = new Form
+        {
+            Name = "claw", Tend = 0.28f,
+            Pts = Poly(3, 3, 8, 13, 16, 22, 20, 26, 12, 28, 5, 31, 14, 35, 21, 38, 22, 46, 28, 53, 38, 57, 48, 53, 54, 44,
+                       53, 34, 47, 26, 40, 20, 33, 12, 27, 5, 28, 13, 26, 19, 22, 19, 13, 9),
+            Deco = (g, al, ph) => ClawEye(g, al, ph)
+        };
+
+        // crawler: a round body on pointed legs, the front leg is the tip, with a cluster of small eyes
+        var bodyC = new PointF(31, 37);
+        d["crawler"] = new Form { Name = "crawler", Tend = 0.22f, Pts = Crawler(bodyC, 12), Deco = (g, al, ph) => CrawlerEyes(g, al, bodyC) };
+
+        // blade: a long serrated blade with a glowing vein
+        d["blade"] = new Form
+        {
+            Name = "blade", Tend = 0.25f,
+            Pts = Poly(3, 3, 6, 16, 10, 28, 16, 39, 24, 48, 33, 55, 42, 59, 48, 60, 53, 56,
+                       48, 50, 44, 48, 42, 41, 37, 40, 35, 33, 30, 32, 27, 25, 22, 24, 19, 17, 14, 16, 11, 9),
+            Deco = (g, al, ph) => BladeVein(g, al, ph)
+        };
+        return d;
+    }
+
+    static PointF[] Teardrop(PointF c, float R)
+    {
+        double dx = Hot.X - c.X, dy = Hot.Y - c.Y, dd = Math.Sqrt(dx * dx + dy * dy);
+        double beta = Math.Atan2(dy, dx), delta = Math.Acos(R / dd);
+        var arc = new List<PointF>();
+        double a0 = beta + delta, a1 = beta - delta + 2 * Math.PI;
+        for (int i = 0; i <= 80; i++)
+        {
+            double ang = a0 + (a1 - a0) * i / 80.0;
+            double r = R * (1 + 0.08 * Math.Sin(2 * (ang - beta)));
+            arc.Add(new PointF((float)(c.X + r * Math.Cos(ang)), (float)(c.Y + r * Math.Sin(ang))));
+        }
+        arc.Reverse();
+        var l = new List<PointF> { Hot }; l.AddRange(arc);
+        return Resample(l, N);
+    }
+
+    static PointF[] Crawler(PointF c, float R)
+    {
+        double a0 = Math.Atan2(Hot.Y - c.Y, Hot.X - c.X);
+        double reach = Dist(Hot, c) - R;
+        // legs: angle offset (deg), length, half-width (rad)
+        double[,] legs = { { 0, reach, 0.13 }, { 52, 15, 0.16 }, { -52, 15, 0.16 }, { 98, 14, 0.15 }, { -98, 14, 0.15 }, { 145, 12, 0.15 }, { -145, 12, 0.15 } };
+        var l = new List<PointF>();
+        int M = 720;
+        for (int i = 0; i < M; i++)
+        {
+            double ang = a0 - 2 * Math.PI * i / M; // decreasing angle = down the left side first
+            double r = R * (1 + 0.05 * Math.Sin(3 * ang));
+            for (int j = 0; j < legs.GetLength(0); j++)
+            {
+                double da = Math.IEEERemainder(ang - (a0 + legs[j, 0] * Math.PI / 180), 2 * Math.PI);
+                double f = Math.Max(0, 1 - Math.Abs(da) / legs[j, 2]);
+                r += legs[j, 1] * f * f * (3 - 2 * f) * (j == 0 ? 1 : 1);
+            }
+            l.Add(new PointF((float)(c.X + r * Math.Cos(ang)), (float)(c.Y + r * Math.Sin(ang))));
+        }
+        l[0] = Hot;
+        return Resample(l, N);
+    }
+
+    // ---------- decorations ----------
+    static readonly Color Glow = Color.FromArgb(57, 255, 106);
+    static readonly Color Pupil = Color.FromArgb(6, 30, 12);
+
+    static void Eye(Graphics g, float x, float y, float hw, float hh, float a)
+    {
+        using (var halo = new SolidBrush(Color.FromArgb((int)(70 * a), Glow)))
+            g.FillEllipse(halo, x - hw - 2.5f, y - hh - 2.5f, 2 * hw + 5, 2 * hh + 5);
+        using (var eb = new SolidBrush(Color.FromArgb((int)(255 * a), Glow)))
+            g.FillEllipse(eb, x - hw, y - hh, 2 * hw, 2 * hh);
+        using (var pb = new SolidBrush(Color.FromArgb((int)(255 * a), Pupil)))
+            g.FillEllipse(pb, x - hw * 0.28f, y - hh * 0.8f, hw * 0.56f, hh * 1.6f);
+    }
+
+    // rotate the drawing so "up" points from c toward the cursor tip
+    static GraphicsState FaceFrame(Graphics g, PointF c, float scale)
+    {
+        float ux = Hot.X - c.X, uy = Hot.Y - c.Y, ul = (float)Math.Sqrt(ux * ux + uy * uy);
+        ux /= ul; uy /= ul;
+        var st = g.Save();
+        g.Transform = new Matrix(-uy, ux, -ux, -uy, c.X, c.Y);
+        g.ScaleTransform(scale, scale);
+        return st;
+    }
+
+    static void CreatureEyes(Graphics g, float a, PointF c)
+    {
+        var st = FaceFrame(g, c, 0.6f + 0.4f * a);
+        float open = SS(0.15f, 1f, a);
+        float[,] e = { { 0, -4, 3.2f, 9f }, { -9, 1, 2.2f, 5.5f }, { 9, 1, 2.2f, 5.5f } };
+        for (int i = 0; i < 3; i++) Eye(g, e[i, 0], e[i, 1], e[i, 2], e[i, 3] * open + 0.6f, a);
+        g.Restore(st);
+    }
+
+    static void ClawEye(Graphics g, float a, float ph)
+    {
+        var c = new PointF(38, 42);
+        var st = FaceFrame(g, c, 0.6f + 0.4f * a);
+        float open = SS(0.15f, 1f, a);
+        Eye(g, 0, 0, 3.6f, 7.5f * open + 0.6f, a);
+        g.Restore(st);
+        // glowing knuckle veins running up the talons
+        using (var p = new Pen(Color.FromArgb((int)(150 * a), Glow), 1.1f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            g.DrawCurve(p, new[] { new PointF(33, 37), new PointF(22, 26), new PointF(12, 14) });
+            g.DrawCurve(p, new[] { new PointF(31, 43), new PointF(21, 36), new PointF(12, 31) });
+            g.DrawCurve(p, new[] { new PointF(40, 35), new PointF(34, 22), new PointF(29, 11) });
+        }
+    }
+
+    static void CrawlerEyes(Graphics g, float a, PointF c)
+    {
+        var st = FaceFrame(g, c, 0.6f + 0.4f * a);
+        float open = SS(0.15f, 1f, a);
+        float[,] e = { { -3.6f, -4, 2.4f, 3.4f }, { 3.6f, -4, 2.4f, 3.4f }, { -6.5f, 1.5f, 1.5f, 2.2f }, { 6.5f, 1.5f, 1.5f, 2.2f } };
+        for (int i = 0; i < 4; i++) Eye(g, e[i, 0], e[i, 1], e[i, 2], e[i, 3] * open + 0.4f, a);
+        g.Restore(st);
+    }
+
+    static void BladeVein(Graphics g, float a, float ph)
+    {
+        float pulse = 0.75f + 0.25f * (float)Math.Sin(ph * 2);
+        var vein = new[] { new PointF(7, 9), new PointF(13, 24), new PointF(22, 38), new PointF(34, 50), new PointF(46, 56) };
+        using (var halo = new Pen(Color.FromArgb((int)(60 * a * pulse), Glow), 4.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            g.DrawCurve(halo, vein);
+        using (var p = new Pen(Color.FromArgb((int)(255 * a * pulse), Glow), 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            g.DrawCurve(p, vein);
+    }
+
+    // ---------- rendering ----------
+    // Spikes (s position on outline, height, width, speed, phase)
     static readonly float[,] Spikes = {
         {0.18f, 9, 0.020f, 9, 0.0f}, {0.30f, 13, 0.024f, 7, 1.3f}, {0.41f, 7, 0.016f, 11, 2.1f},
         {0.52f, 12, 0.022f, 8, 0.7f}, {0.63f, 8, 0.018f, 10, 2.8f}, {0.74f, 11, 0.022f, 7, 1.9f},
@@ -85,20 +235,9 @@ public static class SymbioteGen
         {0.79f, 12, -1.0f, 11, 2.7f}, {0.36f, 10, 0.8f, 12, 3.3f}
     };
 
-    static Bitmap DrawFrame(int f) { float t = f / (float)(Frames - 1); return DrawAt(t, t * 6.2832f); }
-
-    static Bitmap DrawAt(float t, float ph)
+    static Bitmap Render(PointF[] basePts, float ooze, float tend, float ph, Action<Graphics> deco)
     {
-        float m = SS(0.12f, 0.38f, t) * (1 - SS(0.66f, 0.92f, t));            // arrow -> head morph
-        float ooze = SS(0.0f, 0.16f, t) * (1 - SS(0.86f, 1.0f, t));           // black coverage
-        float tend = Math.Min(1.2f, Bump(t, 0.27f, 0.12f) + Bump(t, 0.79f, 0.11f) + 0.35f * m);
-        float eyes = SS(0.33f, 0.46f, t) * (1 - SS(0.64f, 0.75f, t));
-
-        var A = ArrowShape(); var V = HeadShape();
-        var basePts = new PointF[N];
-        for (int k = 0; k < N; k++) basePts[k] = Lerp(A[k], V[k], m);
         float sign = Math.Sign(SignedArea(basePts));
-
         var body = new PointF[N]; var normals = new PointF[N];
         for (int k = 0; k < N; k++)
         {
@@ -111,15 +250,14 @@ public static class SymbioteGen
             for (int j = 0; j < Spikes.GetLength(0); j++)
             {
                 float ds = Math.Abs(s - Spikes[j, 0]); ds = Math.Min(ds, 1 - ds);
-                float g = (float)Math.Exp(-(ds / Spikes[j, 2]) * (ds / Spikes[j, 2]));
+                float gg = (float)Math.Exp(-(ds / Spikes[j, 2]) * (ds / Spikes[j, 2]));
                 float wob = 0.55f + 0.45f * (float)Math.Sin(ph * Spikes[j, 3] * 0.5f + Spikes[j, 4]);
-                disp += tend * Spikes[j, 1] * g * wob * 0.8f;
+                disp += tend * Spikes[j, 1] * gg * wob * 0.8f;
             }
             disp *= mask;
             body[k] = new PointF(basePts[k].X + nrm.X * disp, basePts[k].Y + nrm.Y * disp);
         }
 
-        // tendril strands
         var strands = new List<PointF[]>();
         if (tend > 0.05f)
         {
@@ -150,24 +288,22 @@ public static class SymbioteGen
             var bodyPath = new GraphicsPath(); bodyPath.AddPolygon(body);
             var oozeClip = new GraphicsPath();
             float r = ooze * 80;
-            var oc = new PointF(14, 40);
-            oozeClip.AddEllipse(oc.X - r, oc.Y - r, 2 * r, 2 * r);
+            oozeClip.AddEllipse(14 - r, 40 - r, 2 * r, 2 * r);
+            var white = Color.FromArgb(235, 240, 255);
+            var black = Color.FromArgb(10, 10, 16);
 
-            // 1) outline layer
-            using (var pb = new Pen(Color.Black, 3.2f) { LineJoin = LineJoin.Round })
-                g.DrawPath(pb, bodyPath);
+            // 1) outline layer: black around the white arrow, white around the ooze
+            using (var pb = new Pen(Color.Black, 3.2f) { LineJoin = LineJoin.Round }) g.DrawPath(pb, bodyPath);
             if (ooze > 0)
             {
                 g.SetClip(oozeClip);
-                using (var pw = new Pen(Color.FromArgb(235, 240, 255), 3.2f) { LineJoin = LineJoin.Round })
-                    g.DrawPath(pw, bodyPath);
+                using (var pw = new Pen(white, 3.2f) { LineJoin = LineJoin.Round }) g.DrawPath(pw, bodyPath);
                 g.ResetClip();
             }
-            foreach (var st in strands) DrawStrand(g, st, Color.FromArgb(235, 240, 255), 2.2f);
+            foreach (var st in strands) DrawStrand(g, st, white, 2.2f);
 
             // 2) fill layer
             g.FillPath(Brushes.White, bodyPath);
-            var black = Color.FromArgb(10, 10, 16);
             if (ooze > 0)
             {
                 g.SetClip(oozeClip);
@@ -176,7 +312,7 @@ public static class SymbioteGen
             }
             foreach (var st in strands) DrawStrand(g, st, black, 0);
 
-            // 3) glossy sheen on the symbiote
+            // 3) glossy sheen
             if (ooze > 0.3f)
             {
                 var sheen = new List<PointF>();
@@ -186,8 +322,8 @@ public static class SymbioteGen
                     g.DrawCurve(ps, sheen.ToArray());
             }
 
-            // 4) the creature's face
-            if (eyes > 0.01f) DrawFace(g, eyes, m, ph);
+            // 4) eyes / veins
+            if (deco != null) deco(g);
         }
         return bmp;
     }
@@ -197,52 +333,48 @@ public static class SymbioteGen
         for (int i = 0; i < pts.Length - 1; i++)
         {
             float u = i / (float)(pts.Length - 1);
-            float w = 4.2f * (1 - u) + 0.9f + extra;
-            using (var p = new Pen(c, w) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            using (var p = new Pen(c, 4.2f * (1 - u) + 0.9f + extra) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 g.DrawLine(p, pts[i], pts[i + 1]);
         }
     }
 
-    static void DrawFace(Graphics g, float a, float m, float ph)
+    // One frame of form A morphing into form B, u from 0 to 1.
+    static Bitmap TransFrame(Form A, Form B, float u)
     {
-        // face frame: "up" points from head centre toward the cursor tip
-        float ux = Hot.X - HeadC.X, uy = Hot.Y - HeadC.Y; float ul = (float)Math.Sqrt(ux * ux + uy * uy);
-        ux /= ul; uy /= ul;
-        float rx = -uy, ry = ux; // right-hand axis
-        var st = g.Save();
-        g.TranslateTransform(HeadC.X, HeadC.Y);
-        g.Transform = new Matrix(rx, ry, -ux, -uy, HeadC.X, HeadC.Y); // x -> right, y -> down (away from tip)
-        float sc = 0.6f + 0.4f * a;
-        g.ScaleTransform(sc, sc);
-        int alpha = (int)(255 * a);
-        // original look: three glowing green slit eyes that blink open as the ooze settles
-        var glow = Color.FromArgb(57, 255, 106);
-        float open = SS(0.15f, 1f, a);
-        float[,] eyes = { { 0, -4, 3.2f, 9f }, { -9, 1, 2.2f, 5.5f }, { 9, 1, 2.2f, 5.5f } }; // x, y, halfWidth, halfHeight
-        for (int i = 0; i < 3; i++)
+        float m, ooze;
+        if (A.IsArrow) { m = SS(0.24f, 0.76f, u); ooze = SS(0f, 0.32f, u); }        // ooze swallows the arrow first
+        else if (B.IsArrow) { m = SS(0.32f, 0.84f, u); ooze = 1 - SS(0.72f, 1f, u); } // ooze leaves last
+        else { m = SS(0.15f, 0.85f, u); ooze = 1; }
+        var pts = new PointF[N];
+        for (int k = 0; k < N; k++) pts[k] = Lerp(A.Pts[k], B.Pts[k], m);
+        float tend = Math.Min(1.2f, Bump(u, 0.5f, 0.24f) + A.Tend * (1 - m) + B.Tend * m);
+        float ph = PI + 2.5f * (float)Math.Sin(PI * u); // starts and ends where the idle loop starts
+        float aA = A.Deco == null ? 0 : 1 - SS(0.08f, 0.3f, u);
+        float aB = B.Deco == null ? 0 : SS(0.66f, 0.92f, u);
+        return Render(pts, ooze, tend, ph, g =>
         {
-            float ex = eyes[i, 0], ey = eyes[i, 1], hw = eyes[i, 2], hh = eyes[i, 3] * open + 0.6f;
-            using (var halo = new SolidBrush(Color.FromArgb((int)(70 * a), glow)))
-                g.FillEllipse(halo, ex - hw - 2.5f, ey - hh - 2.5f, 2 * hw + 5, 2 * hh + 5);
-            using (var eb = new SolidBrush(Color.FromArgb(alpha, glow)))
-                g.FillEllipse(eb, ex - hw, ey - hh, 2 * hw, 2 * hh);
-            using (var pupil = new SolidBrush(Color.FromArgb(alpha, 6, 30, 12)))
-                g.FillEllipse(pupil, ex - hw * 0.28f, ey - hh * 0.8f, hw * 0.56f, hh * 1.6f);
-        }        g.Restore(st);
+            if (aA > 0.01f) A.Deco(g, aA, ph);
+            if (aB > 0.01f) B.Deco(g, aB, ph);
+        });
     }
 
-    // ---- file writers ----
+    static Bitmap IdleFrame(Form F, int i)
+    {
+        float ph = PI + 0.9f * (float)Math.Sin(2 * Math.PI * i / IdleFrames); // swings back and forth: seamless loop
+        return Render(F.Pts, 1, F.Tend, ph, g => F.Deco(g, 1, ph));
+    }
+
+    // ---------- file writers ----------
     static byte[] CurBytes(Bitmap b)
     {
         using (var ms = new MemoryStream())
         using (var w = new BinaryWriter(ms))
         {
             int xor = S * S * 4, and = S * (S / 8);
-            int imgSize = 40 + xor + and;
             w.Write((short)0); w.Write((short)2); w.Write((short)1);           // ICONDIR (type 2 = cursor)
             w.Write((byte)S); w.Write((byte)S); w.Write((byte)0); w.Write((byte)0);
             w.Write((short)Hot.X); w.Write((short)Hot.Y);
-            w.Write(imgSize); w.Write(22);
+            w.Write(40 + xor + and); w.Write(22);
             w.Write(40); w.Write(S); w.Write(S * 2); w.Write((short)1); w.Write((short)32); // BITMAPINFOHEADER
             w.Write(0); w.Write(xor + and); w.Write(0); w.Write(0); w.Write(0); w.Write(0);
             for (int y = S - 1; y >= 0; y--)
@@ -262,72 +394,6 @@ public static class SymbioteGen
         if ((data.Length & 1) == 1) w.Write((byte)0);
     }
 
-    public static void Build(string outDir)
-    {
-        Directory.CreateDirectory(outDir);
-        var frames = new List<Bitmap>();
-        for (int f = 0; f < Frames; f++) frames.Add(DrawFrame(f));
-
-        byte[] anih;
-        using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
-        {
-            w.Write(36); w.Write(Frames); w.Write(Frames); w.Write(0); w.Write(0); w.Write(0); w.Write(0);
-            w.Write(RateJiffies); w.Write(1); anih = ms.ToArray();
-        }
-        byte[] fram;
-        using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
-        {
-            w.Write(System.Text.Encoding.ASCII.GetBytes("fram"));
-            foreach (var fb in frames) Chunk(w, "icon", CurBytes(fb));
-            fram = ms.ToArray();
-        }
-        byte[] body;
-        using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
-        {
-            w.Write(System.Text.Encoding.ASCII.GetBytes("ACON"));
-            Chunk(w, "anih", anih);
-            Chunk(w, "LIST", fram);
-            body = ms.ToArray();
-        }
-        using (var fs = File.Create(Path.Combine(outDir, "symbiote-morph.ani")))
-        using (var w = new BinaryWriter(fs)) Chunk(w, "RIFF", body);
-
-        // preview sheet (2x, light + dark rows) for checking the animation
-        int sc = 2, cols = 8, rows = (Frames + cols - 1) / cols;
-        using (var sheet = new Bitmap(cols * S * sc, rows * S * sc * 2))
-        using (var g = Graphics.FromImage(sheet))
-        {
-            g.InterpolationMode = InterpolationMode.NearestNeighbor;
-            g.Clear(Color.FromArgb(200, 200, 205));
-            g.FillRectangle(new SolidBrush(Color.FromArgb(30, 34, 40)), 0, rows * S * sc, sheet.Width, rows * S * sc);
-            for (int f = 0; f < Frames; f++)
-            {
-                int cx = (f % cols) * S * sc, cy = (f / cols) * S * sc;
-                g.DrawImage(frames[f], cx, cy, S * sc, S * sc);
-                g.DrawImage(frames[f], cx, cy + rows * S * sc, S * sc, S * sc);
-            }
-            sheet.Save(Path.Combine(outDir, "preview.png"), ImageFormat.Png);
-        }
-        foreach (var fb in frames) fb.Dispose();
-
-        // "stay" mode: morph in (first half), idle loop as the creature, morph out (second half)
-        var inF = new List<Bitmap>(); var idleF = new List<Bitmap>(); var outF = new List<Bitmap>();
-        for (int i = 0; i < 16; i++) { float t = i * 0.5f / 15; inF.Add(DrawAt(t, t * 6.2832f)); }
-        for (int i = 0; i < 24; i++) idleF.Add(DrawAt(0.5f, 3.1416f + 0.9f * (float)Math.Sin(6.2832 * i / 24)));
-        for (int i = 0; i < 16; i++) { float t = 0.5f + i * 0.5f / 15; outF.Add(DrawAt(t, t * 6.2832f)); }
-        WriteAni(Path.Combine(outDir, "symbiote-in.ani"), inF, RateJiffies);
-        WriteAni(Path.Combine(outDir, "symbiote-idle.ani"), idleF, 5);
-        WriteAni(Path.Combine(outDir, "symbiote-out.ani"), outF, RateJiffies);
-        using (var sheet = new Bitmap(12 * S * 2, 2 * S * 2))
-        using (var g = Graphics.FromImage(sheet))
-        {
-            g.Clear(Color.FromArgb(30, 34, 40));
-            for (int i = 0; i < 24; i++) g.DrawImage(idleF[i], (i % 12) * S * 2, (i / 12) * S * 2, S * 2, S * 2);
-            sheet.Save(Path.Combine(outDir, "preview-idle.png"), ImageFormat.Png);
-        }
-        foreach (var b in inF) b.Dispose(); foreach (var b in idleF) b.Dispose(); foreach (var b in outF) b.Dispose();
-    }
-
     static void WriteAni(string path, List<Bitmap> frames, int rate)
     {
         byte[] anih, fram, body;
@@ -338,5 +404,65 @@ public static class SymbioteGen
         using (var ms = new MemoryStream()) using (var w = new BinaryWriter(ms))
         { w.Write(System.Text.Encoding.ASCII.GetBytes("ACON")); Chunk(w, "anih", anih); Chunk(w, "LIST", fram); body = ms.ToArray(); }
         using (var fs = File.Create(path)) using (var w = new BinaryWriter(fs)) Chunk(w, "RIFF", body);
+    }
+
+    static List<Bitmap> Trans(string from, string to)
+    {
+        var l = new List<Bitmap>();
+        for (int i = 0; i < TransFrames; i++) l.Add(TransFrame(Forms[from], Forms[to], i / (float)(TransFrames - 1)));
+        return l;
+    }
+
+    // ---------- build ----------
+    public static void Build(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+        foreach (var old in Directory.GetFiles(outDir, "*.ani")) File.Delete(old);
+
+        // transitions: arrow -> first form, each form -> next, last form -> arrow,
+        // and every form -> arrow (for the "back to arrow" shortcut)
+        var pairs = new List<string[]>();
+        pairs.Add(new[] { "arrow", Cycle[0] });
+        for (int i = 0; i < Cycle.Length - 1; i++) pairs.Add(new[] { Cycle[i], Cycle[i + 1] });
+        foreach (var f in Cycle) pairs.Add(new[] { f, "arrow" });
+
+        var sheetRows = new List<List<Bitmap>>();
+        foreach (var p in pairs)
+        {
+            var frames = Trans(p[0], p[1]);
+            WriteAni(Path.Combine(outDir, "trans-" + p[0] + "-" + p[1] + ".ani"), frames, RateJiffies);
+            bool inCycle = p[1] != "arrow" || p[0] == Cycle[Cycle.Length - 1];
+            if (inCycle) sheetRows.Add(frames); else foreach (var b in frames) b.Dispose();
+        }
+
+        var idleFirst = new List<Bitmap>();
+        foreach (var f in Cycle)
+        {
+            var frames = new List<Bitmap>();
+            for (int i = 0; i < IdleFrames; i++) frames.Add(IdleFrame(Forms[f], i));
+            WriteAni(Path.Combine(outDir, "idle-" + f + ".ani"), frames, IdleRate);
+            idleFirst.Add(frames[0]);
+            for (int i = 1; i < frames.Count; i++) frames[i].Dispose();
+        }
+
+        // preview: the four forms, then the whole Alt+C cycle row by row
+        var bg = Color.FromArgb(30, 34, 40);
+        using (var sheet = new Bitmap(Cycle.Length * S * 3, S * 3))
+        using (var g = Graphics.FromImage(sheet))
+        {
+            g.InterpolationMode = InterpolationMode.NearestNeighbor; g.Clear(bg);
+            for (int i = 0; i < idleFirst.Count; i++) g.DrawImage(idleFirst[i], i * S * 3, 0, S * 3, S * 3);
+            sheet.Save(Path.Combine(outDir, "preview-forms.png"), ImageFormat.Png);
+        }
+        using (var sheet = new Bitmap(TransFrames * S, sheetRows.Count * S))
+        using (var g = Graphics.FromImage(sheet))
+        {
+            g.Clear(bg);
+            for (int r = 0; r < sheetRows.Count; r++)
+                for (int i = 0; i < TransFrames; i++) g.DrawImage(sheetRows[r][i], i * S, r * S, S, S);
+            sheet.Save(Path.Combine(outDir, "preview-cycle.png"), ImageFormat.Png);
+        }
+        foreach (var row in sheetRows) foreach (var b in row) b.Dispose();
+        foreach (var b in idleFirst) b.Dispose();
     }
 }

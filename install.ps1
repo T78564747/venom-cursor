@@ -27,4 +27,4 @@ $lnk.WindowStyle = 7
 $lnk.Save()
 
 Start-Process $lnkPath
-"Installed to $dest. Press Alt+C to transform, Alt+C again to change back."
+"Installed to $dest. Press Alt+C to shapeshift into the next form, Alt+Shift+C to go back to the arrow."

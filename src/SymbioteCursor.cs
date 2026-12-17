@@ -1,6 +1,7 @@
-﻿// Tray app: when C is pressed (without Ctrl/Alt/Win), the system cursor plays
-// symbiote-morph.ani once, then the normal cursor scheme is restored.
-// The key press is passed through untouched.
+﻿// Tray app that shapeshifts the Windows cursor.
+//   Alt+C        morph into the next form (arrow -> creature -> claw -> crawler -> blade -> arrow)
+//   Alt+Shift+C  melt straight back into the normal arrow
+// Every key press is passed through untouched; nothing is logged or stored.
 using System;
 using System.Drawing;
 using System.IO;
@@ -20,19 +21,25 @@ public static class SymbioteCursor
     [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, IntPtr pv, uint winIni);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
 
-    const int WH_KEYBOARD_LL = 13, WM_KEYDOWN = 0x100, VK_C = 0x43;
+    const int WH_KEYBOARD_LL = 13, WM_SYSKEYDOWN = 0x104, VK_C = 0x43;
     const uint SPI_SETCURSORS = 0x57;
     static readonly uint[] CursorIds = { 32512 /*arrow*/, 32513 /*I-beam*/, 32649 /*hand*/ };
     const int MorphMs = 800; // 16 frames x 50 ms
+
+    // Must match SymbioteGen.Cycle
+    static readonly string[] Forms = { "creature", "claw", "crawler", "blade" };
 
     static readonly HookProc Proc = Hook;
     static IntPtr hook;
     static System.Windows.Forms.Timer timer;
     static string dir;
-    enum Mode { Normal, MorphingIn, Creature, MorphingOut }
-    static Mode mode = Mode.Normal;
+    static NotifyIcon tray;
+    static int current = -1;   // -1 = normal arrow, otherwise an index into Forms
+    static int target = -1;    // where the running morph ends
+    static bool morphing;
 
     static bool Down(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    static string Name(int i) { return i < 0 ? "arrow" : Forms[i]; }
 
     [STAThread]
     public static void Run(string folder)
@@ -46,20 +53,23 @@ public static class SymbioteCursor
             timer = new System.Windows.Forms.Timer { Interval = MorphMs };
             timer.Tick += delegate {
                 timer.Stop();
-                if (mode == Mode.MorphingIn) { SetAll("symbiote-idle.ani"); mode = Mode.Creature; }
-                else if (mode == Mode.MorphingOut) Restore();
+                morphing = false;
+                current = target;
+                if (current < 0) Restore(); else SetAll("idle-" + Forms[current] + ".ani");
+                UpdateTray();
             };
 
-            var tray = new NotifyIcon
+            tray = new NotifyIcon
             {
                 Icon = SystemIcons.Application,
-                Text = "Symbiote cursor - press Alt+C to transform / change back",
                 Visible = true,
                 ContextMenu = new ContextMenu(new[] {
-                    new MenuItem("Transform / change back", delegate { Toggle(); }),
+                    new MenuItem("Next shape (Alt+C)", delegate { Next(); }),
+                    new MenuItem("Back to arrow (Alt+Shift+C)", delegate { Home(); }),
                     new MenuItem("Exit", delegate { Application.Exit(); })
                 })
             };
+            UpdateTray();
 
             hook = SetWindowsHookEx(WH_KEYBOARD_LL, Proc, GetModuleHandle(null), 0);
             Application.Run();
@@ -72,11 +82,13 @@ public static class SymbioteCursor
 
     static IntPtr Hook(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        // Alt+C: with Alt held, Windows sends WM_SYSKEYDOWN and sets LLKHF_ALTDOWN (0x20) in the flags
-        if (nCode >= 0 && wParam == (IntPtr)0x104 && Marshal.ReadInt32(lParam) == VK_C
+        // With Alt held, Windows sends WM_SYSKEYDOWN and sets LLKHF_ALTDOWN (0x20) in the flags
+        if (nCode >= 0 && wParam == (IntPtr)WM_SYSKEYDOWN && Marshal.ReadInt32(lParam) == VK_C
             && (Marshal.ReadInt32(lParam, 8) & 0x20) != 0
-            && !Down(0x11) && !Down(0x5B) && !Down(0x5C)) // not Ctrl+Alt+C or Win+Alt+C
-            Toggle();
+            && !Down(0x11) && !Down(0x5B) && !Down(0x5C)) // not with Ctrl or Win
+        {
+            if (Down(0x10)) Home(); else Next();
+        }
         return CallNextHookEx(hook, nCode, wParam, lParam);
     }
 
@@ -87,17 +99,26 @@ public static class SymbioteCursor
         foreach (var id in CursorIds) SetSystemCursor(LoadCursorFromFile(path), id);
     }
 
-    // C once: morph into the creature and stay. C again: melt back into the arrow.
-    static void Toggle()
+    static void MorphTo(int to)
     {
-        if (mode == Mode.Normal) { mode = Mode.MorphingIn; SetAll("symbiote-in.ani"); timer.Start(); }
-        else if (mode == Mode.Creature) { mode = Mode.MorphingOut; SetAll("symbiote-out.ani"); timer.Start(); }
-        // ignore presses (and key repeat) while a morph is playing
+        if (morphing || to == current) return; // ignore presses (and key repeat) mid-morph
+        morphing = true;
+        target = to;
+        SetAll("trans-" + Name(current) + "-" + Name(to) + ".ani");
+        timer.Start();
+    }
+
+    static void Next() { MorphTo(current + 1 >= Forms.Length ? -1 : current + 1); }
+    static void Home() { if (current >= 0) MorphTo(-1); }
+
+    static void UpdateTray()
+    {
+        tray.Text = "Symbiote cursor: " + Name(current) + " (Alt+C next, Alt+Shift+C arrow)";
     }
 
     static void Restore()
     {
         SystemParametersInfo(SPI_SETCURSORS, 0, IntPtr.Zero, 0); // reload the user's cursor scheme
-        mode = Mode.Normal;
+        current = -1;
     }
 }
