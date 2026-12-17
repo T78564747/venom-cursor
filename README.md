@@ -87,3 +87,7 @@ The code is compiled in memory by `Add-Type` each time it starts, instead of bei
 - **Different key:** change `VK_C` (and the Alt check) in `Hook()` in `src/SymbioteCursor.cs`.
 - **Different look:** edit `SymbioteGen.cs`. Eye colour is `glow`, body colour is `black`, and the tendrils are set in `Spikes` and `Strands`. Then run `.\build.ps1` and restart the listener from the tray.
 - **Speed:** `RateJiffies` sets the frame time in 1/60 s units. Keep `MorphMs` in the listener equal to 16 frames × that time.
+
+## License
+
+[MIT](LICENSE)
